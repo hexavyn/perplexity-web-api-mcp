@@ -202,6 +202,7 @@ impl Client {
                 frontend_context_uuid: Uuid::new_v4().to_string(),
                 frontend_uuid: Uuid::new_v4().to_string(),
                 is_incognito: request.incognito,
+                is_nav_suggestions_disabled: true,
                 language: &request.language,
                 last_backend_uuid: request.follow_up.and_then(|f| f.backend_uuid),
                 mode: mode_str,

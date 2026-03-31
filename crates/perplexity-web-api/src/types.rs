@@ -266,6 +266,7 @@ pub(crate) struct AskParams<'a> {
     pub frontend_context_uuid: String,
     pub frontend_uuid: String,
     pub is_incognito: bool,
+    pub is_nav_suggestions_disabled: bool,
     pub language: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_backend_uuid: Option<String>,

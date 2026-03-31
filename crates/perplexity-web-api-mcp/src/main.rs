@@ -1,23 +1,25 @@
 //! MCP server exposing Perplexity AI tools for search, research, and reasoning.
+#![feature(gen_blocks)]
 
+mod combine;
 mod server;
 
 use perplexity_web_api::{AuthCookies, Client, ReasonModel, SearchModel};
 use rmcp::{
-    ServiceExt,
     transport::{
         stdio,
-        streamable_http_server::{StreamableHttpService, session::local::LocalSessionManager},
+        streamable_http_server::{session::local::LocalSessionManager, StreamableHttpService},
     },
+    ServiceExt,
 };
 use std::{env, env::VarError};
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing_subscriber::{fmt, EnvFilter};
 
 use crate::server::PerplexityServer;
 
 #[cfg(unix)]
 async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
+    use tokio::signal::unix::{signal, SignalKind};
 
     match signal(SignalKind::terminate()) {
         Ok(mut sigterm) => {
@@ -93,44 +95,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let session_token = optional_env("PERPLEXITY_SESSION_TOKEN")?;
     let csrf_token = optional_env("PERPLEXITY_CSRF_TOKEN")?;
-    let tokenless = session_token.is_none() || csrf_token.is_none();
 
-    let (default_ask_model, default_reason_model) = if tokenless {
-        // In tokenless mode, model overrides are not supported.
-        if env::var("PERPLEXITY_ASK_MODEL").is_ok() {
-            return Err(std::io::Error::other(
-                "PERPLEXITY_ASK_MODEL cannot be used without authentication tokens.\n\n\
-                 To use model configuration, provide both:\n\
-                   PERPLEXITY_SESSION_TOKEN  - Perplexity session token\n\
-                   PERPLEXITY_CSRF_TOKEN     - Perplexity CSRF token",
-            )
-            .into());
-        }
-        if env::var("PERPLEXITY_REASON_MODEL").is_ok() {
-            return Err(std::io::Error::other(
-                "PERPLEXITY_REASON_MODEL cannot be used without authentication tokens.\n\n\
-                 To use model configuration, provide both:\n\
-                   PERPLEXITY_SESSION_TOKEN  - Perplexity session token\n\
-                   PERPLEXITY_CSRF_TOKEN     - Perplexity CSRF token",
-            )
-            .into());
-        }
-        (Some(SearchModel::Turbo), None)
-    } else {
+    if session_token.is_none() || csrf_token.is_none() {
+        return Err(std::io::Error::other(
+            "Authentication tokens are required for model configuration.\n\nTo use model \
+             configuration, provide both:\nPERPLEXITY_SESSION_TOKEN  - Perplexity session \
+             token\nPERPLEXITY_CSRF_TOKEN     - Perplexity CSRF token",
+        )
+        .into());
+    }
+
+    let (default_ask_model, default_reason_model) = {
         let ask = optional_model_env::<SearchModel>("PERPLEXITY_ASK_MODEL")?
             .unwrap_or(SearchModel::ProAuto);
-        let reason = optional_model_env::<ReasonModel>("PERPLEXITY_REASON_MODEL")?;
-        (Some(ask), reason)
+        let reason = optional_model_env::<ReasonModel>("PERPLEXITY_REASON_MODEL")?
+            .unwrap_or(ReasonModel::Gemini31Pro);
+        (Some(ask), Some(reason))
     };
 
-    if tokenless {
-        tracing::info!(
-            "Starting Perplexity MCP server in tokenless mode (only perplexity_search and \
-             perplexity_ask with turbo model are available)"
-        );
-    } else {
-        tracing::info!("Starting Perplexity MCP server");
-    }
+    tracing::info!("Starting Perplexity MCP server");
 
     let mut builder = Client::builder();
     if let (Some(session), Some(csrf)) = (session_token, csrf_token) {
@@ -144,10 +127,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("Perplexity client initialized");
 
+    let incognito =
+        optional_env("PERPLEXITY_INCOGNITO")?.unwrap_or_else(|| "true".to_owned()) == "true";
     let server =
-        PerplexityServer::new(client, default_ask_model, default_reason_model, tokenless);
+        PerplexityServer::new(client, default_ask_model, default_reason_model, incognito);
 
-    let transport = optional_env("MCP_TRANSPORT")?.unwrap_or_else(|| "stdio".to_owned());
+    let transport =
+        optional_env("MCP_TRANSPORT")?.unwrap_or_else(|| "streamable-http".to_owned());
 
     match transport.as_str() {
         "stdio" => {
@@ -184,7 +170,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         other => {
             return Err(std::io::Error::other(format!(
-                "Unknown MCP_TRANSPORT value: '{other}'. Valid values: 'stdio', 'streamable-http'"
+                "Unknown MCP_TRANSPORT value: '{other}'. Valid values: 'stdio', \
+                 'streamable-http'"
             ))
             .into());
         }

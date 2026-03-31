@@ -14,7 +14,7 @@
     </a>
 </p>
 
-MCP (Model Context Protocol) server that exposes Perplexity AI search, research, and reasoning capabilities as tools.
+MCP (Model Context Protocol) server that exposes Perplexity AI web research capabilities as a tool.
 
 ## No API Key Required
 
@@ -22,18 +22,7 @@ This MCP server uses your Perplexity account session directly — **no API key n
 
 Perplexity offers a separate [paid API](https://docs.perplexity.ai/guides/pricing) with per-request pricing that is charged independently from your Pro subscription. With this MCP, you don't need to pay for API access — your existing Perplexity subscription (or even a free account) is enough.
 
-Simply extract the session tokens from your browser cookies, and you're ready to use Perplexity search, research, and reasoning in your IDE.
-
-## Tokenless Mode
-
-The server can run **without any authentication tokens**. In this mode:
-
-- Only `perplexity_search` (links only) and `perplexity_ask` (answer with sources) are available — `perplexity_research` and `perplexity_reason` require tokens.
-- Both tools use the `turbo` model; `PERPLEXITY_ASK_MODEL` and `PERPLEXITY_REASON_MODEL` cannot be set (the server will throw an error if they are).
-
-To use tokenless mode, simply omit `PERPLEXITY_SESSION_TOKEN` and `PERPLEXITY_CSRF_TOKEN` from your configuration.
-
-For full access to all tools and model selection, provide both tokens as described in the [Configuration](#configuration) section below.
+Simply extract the session tokens from your browser cookies, and you're ready to use Perplexity web research in your IDE.
 
 ## Requirements
 
@@ -58,21 +47,22 @@ This server requires a Perplexity AI account. You need to extract two authentica
 
 ### Environment Variables
 
-- `PERPLEXITY_SESSION_TOKEN` (optional): Perplexity session token (`next-auth.session-token` cookie). Required for `perplexity_research` and `perplexity_reason`.
-- `PERPLEXITY_CSRF_TOKEN` (optional): Perplexity CSRF token (`next-auth.csrf-token` cookie). Required for `perplexity_research` and `perplexity_reason`.
-- `PERPLEXITY_ASK_MODEL` (optional, requires tokens): Model for `perplexity_ask`.
+- `PERPLEXITY_SESSION_TOKEN` (**required**): Perplexity session token (`__Secure-next-auth.session-token` cookie).
+- `PERPLEXITY_CSRF_TOKEN` (**required**): Perplexity CSRF token (`next-auth.csrf-token` cookie).
+- `PERPLEXITY_ASK_MODEL` (optional): Model used when `reasoning` is `false`.
   Valid values:
-    - `turbo` (default for tokenless)
-    - `pro-auto` (default for authenticated)
+    - `turbo`
+    - `pro-auto` (default)
     - `sonar`
     - `gpt-5.4`
     - `claude-4.6-sonnet`
     - `nemotron-3-super`
-- `PERPLEXITY_REASON_MODEL` (optional, requires tokens): Model for `perplexity_reason`.
+- `PERPLEXITY_REASON_MODEL` (optional): Model used when `reasoning` is `true`.
   Valid values:
     - `gemini-3.1-pro` (default)
     - `gpt-5.4-thinking`
     - `claude-4.6-sonnet-thinking`
+- `PERPLEXITY_INCOGNITO` (optional): When `true` (default), queries are not saved to your Perplexity history.
 
 ### Claude Code
 
@@ -194,76 +184,33 @@ The [authentication tokens and model variables](#configuration) described above 
 
 ## Available Tools
 
-### `perplexity_search`
+### `perplexity_ask`
 
-Quick web search using the `turbo` model. Returns only links, titles, and snippets — no generated answer.
+Web research tool that searches the public web and returns a cited Markdown answer. Supports multi-turn conversations via the returned `follow_up_uuid`.
 
-**Best for:** Finding relevant URLs and sources quickly.
+**Best for:** Any web research task — from quick factual lookups to in-depth multi-source analysis.
 
 **Parameters:**
 
-- `query` (required): The search query or question
-- `sources` (optional): Array of sources - `"web"`, `"scholar"`, `"social"`. Defaults to `["web"]`
-- `language` (optional): Language code, e.g., `"en-US"`. Defaults to `"en-US"`
-
-### `perplexity_ask`
-
-Ask Perplexity AI a question and get a comprehensive answer with source citations. By default uses the best model (Pro auto mode) when authentication tokens are provided, or `turbo` in tokenless mode. Can be configured via `PERPLEXITY_ASK_MODEL`.
-
-**Best for:** Getting detailed answers to questions with web context.
-
-**Parameters:** Same as `perplexity_search`.
-
-### `perplexity_reason`
-
-Advanced reasoning and problem-solving. By default uses Perplexity's `sonar-reasoning` model, but can be configured via `PERPLEXITY_REASON_MODEL`.
-
-**Best for:** Logical problems, complex analysis, decision-making, and tasks requiring step-by-step reasoning.
-
-**Parameters:** Same as `perplexity_search`.
-
-### `perplexity_research`
-
-Deep, comprehensive research using Perplexity's sonar-deep-research (`pplx_alpha`) model.
-
-**Best for:** Complex topics requiring detailed investigation, comprehensive reports, and in-depth analysis. Provides thorough analysis with citations.
-
-**Parameters:** Same as `perplexity_search`.
+- `query` (required): The research query or task brief. For simple lookups a plain query works. For tasks needing depth or structure, use a concise Markdown brief: start with an H1 title, add context sections, and close with success criteria.
+- `reasoning` (required): Controls research depth.
+  - `false` — fast retrieval; best for low-stakes lookups where a rough answer is acceptable (~20–60s).
+  - `true` — thorough, multi-source reasoning; best for tasks where accuracy, synthesis, or depth matters (~60–180s).
+- `sources` (optional): Array of source types to search. Supported: `"web"`, `"scholar"`, `"social"`. Defaults to `["web"]`.
+- `follow_up_uuid` (optional): Opaque thread identifier returned by a previous call. Pass it to continue the same research thread without restating context.
 
 ## Response Format
 
-`perplexity_search` returns only web results:
+`perplexity_ask` returns a cited Markdown answer and an optional thread identifier for follow-up queries:
 
 ```json
 {
-  "web_results": [
-    {
-      "name": "Source name",
-      "url": "https://example.com",
-      "snippet": "Source snippet"
-    }
-  ]
+  "answer": "The generated answer in cited Markdown...",
+  "follow_up_uuid": "opaque-thread-id-for-follow-up"
 }
 ```
 
-`perplexity_ask`, `perplexity_research`, and `perplexity_reason` return a full response:
-
-```json
-{
-  "answer": "The generated answer text...",
-  "web_results": [
-    {
-      "name": "Source name",
-      "url": "https://example.com",
-      "snippet": "Source snippet"
-    }
-  ],
-  "follow_up": {
-    "backend_uuid": "uuid-for-follow-up-queries",
-    "attachments": []
-  }
-}
-```
+Pass `follow_up_uuid` back as the `follow_up_uuid` parameter in your next request to continue the conversation thread.
 
 ## License
 

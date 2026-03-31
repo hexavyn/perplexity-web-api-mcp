@@ -2,3 +2,9 @@ edition = "2024"
 max_width = 95
 newline_style = "Unix"
 use_small_heuristics = "Max"
+
+wrap_comments = true
+comment_width = 95
+
+unstable_features = true
+format_strings = true

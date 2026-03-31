@@ -1,60 +1,84 @@
+use crate::combine::combine_answer_and_web_results;
+use futures_util::TryStreamExt;
 use perplexity_web_api::{
-    Client, ModelPreference, ReasonModel, SearchMode, SearchModel, SearchRequest,
-    SearchWebResult, Source,
+    Client, FollowUpContext, ModelPreference, ReasonModel, SearchEvent, SearchMode,
+    SearchModel, SearchRequest, Source,
 };
 use rmcp::{
-    ErrorData as McpError, ServerHandler,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, Content, Implementation, ServerCapabilities, ServerInfo},
-    schemars, tool, tool_handler, tool_router,
+    handler::server::{
+        router::tool::ToolRouter,
+        wrapper::{Json, Parameters},
+    }, model::{Implementation, ProgressNotificationParam, ServerCapabilities, ServerInfo}, schemars,
+    service::RequestContext,
+    tool,
+    tool_handler,
+    tool_router,
+    ErrorData as McpError, RoleServer, ServerHandler,
 };
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::time::Duration;
+use tokio::time;
+use tokio_stream::wrappers::IntervalStream;
+use tokio_stream::StreamExt;
+use tracing::debug;
 
-/// Request parameters shared by all Perplexity tools.
+// ---------------------------------------------------------------------------
+// Request / Response schemas
+// ---------------------------------------------------------------------------
+
+/// Request payload for the web research tool.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PerplexityRequest {
-    /// The search query or question to ask.
+    /// The research task spec.
+    ///
+    /// Use a concise Markdown spec: start with an H1 title, add a few context sections, and
+    /// end with success criteria.
     pub query: String,
 
-    /// Information sources to search. Valid values: "web", "scholar", "social".
-    /// Defaults to ["web"] if not specified.
+    /// Controls research depth.
+    ///
+    /// `false`: fast retrieval — use for lookups where a rough answer is acceptable. Accuracy
+    /// is best-effort.
+    ///
+    /// `true`: thorough, multi-source reasoning — use for tasks that benefit from accuracy,
+    /// synthesis, or depth. Slower but significantly higher quality.
+    pub reasoning: bool,
+
+    /// Source types to search. Omit for the default (`["web"]`).
+    ///
+    /// Supported values: `"web"`, `"scholar"`, `"social"`.
     #[serde(default)]
     pub sources: Option<Vec<String>>,
 
-    /// Language code (ISO 639), e.g., "en-US". Defaults to "en-US".
-    #[serde(default)]
-    pub language: Option<String>,
+    /// Research context identifier from an earlier response.
+    ///
+    /// If available, prefer the latest `follow_up_uuid` returned by the tool so the request
+    /// continues in the same context.
+    ///
+    /// Pass an empty string `""` only to intentionally start a fresh, isolated context
+    /// instead of reusing prior context.
+    pub follow_up_uuid: String,
 }
 
-/// Response from Perplexity tools.
+/// Response payload returned by the web research tool.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PerplexityResponse {
-    /// The generated answer text.
-    pub answer: Option<String>,
+    /// Cited Markdown answer with inline footnote references and source definitions.
+    pub answer: String,
 
-    /// Web search results/sources from the response.
-    pub web_results: Vec<SearchWebResult>,
-
-    /// Context for making follow-up queries.
-    pub follow_up: FollowUpInfo,
+    /// Opaque context identifier for later requests.
+    ///
+    /// Retain this value and pass it back as `follow_up_uuid` when you want to continue the
+    /// same research context.
+    ///
+    /// Maybe an empty string `""`, which means no reusable context was provided.
+    pub follow_up_uuid: String,
 }
 
-/// Follow-up context information.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct FollowUpInfo {
-    /// Backend UUID for follow-up queries.
-    pub backend_uuid: Option<String>,
-
-    /// Attachment URLs from the response.
-    pub attachments: Vec<String>,
-}
-
-/// Search-only response containing just links, titles, and snippets.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct SearchOnlyResponse {
-    /// Web search results with titles, URLs, and snippets.
-    pub web_results: Vec<SearchWebResult>,
-}
+// ---------------------------------------------------------------------------
+// Server implementation
+// ---------------------------------------------------------------------------
 
 /// MCP server wrapping Perplexity AI client.
 #[derive(Clone)]
@@ -62,222 +86,199 @@ pub struct PerplexityServer {
     client: Client,
     ask_model: Option<SearchModel>,
     reason_model: Option<ReasonModel>,
-    tokenless: bool,
     tool_router: ToolRouter<Self>,
-}
-
-fn to_json_tool_result(value: &impl Serialize) -> Result<CallToolResult, McpError> {
-    let json = serde_json::to_string_pretty(value).map_err(|e| {
-        McpError::internal_error(format!("JSON serialization error: {}", e), None)
-    })?;
-    Ok(CallToolResult::success(vec![Content::text(json)]))
+    incognito: bool,
 }
 
 impl PerplexityServer {
     /// Creates a new server instance with the given Perplexity client.
-    ///
-    /// When `tokenless` is `true`, only `perplexity_search` and `perplexity_ask`
-    /// (both with the `turbo` model) are registered. The `perplexity_research` and
-    /// `perplexity_reason` tools require authenticated session cookies and are
-    /// removed from the router.
     pub fn new(
         client: Client,
         ask_model: Option<SearchModel>,
         reason_model: Option<ReasonModel>,
-        tokenless: bool,
+        incognito: bool,
     ) -> Self {
-        let mut tool_router = Self::tool_router();
-        if tokenless {
-            tool_router.remove_route("perplexity_research");
-            tool_router.remove_route("perplexity_reason");
-        }
-        Self { client, ask_model, reason_model, tokenless, tool_router }
+        let tool_router = Self::tool_router();
+        Self { client, ask_model, reason_model, tool_router, incognito }
     }
 
     /// Helper to execute a search with the given mode.
-    async fn do_search(
+    async fn do_search<F, Fut>(
         &self,
         params: PerplexityRequest,
         mode: SearchMode,
-        model_preference: Option<ModelPreference>,
-    ) -> Result<PerplexityResponse, McpError> {
-        let effective_mode = if mode == SearchMode::Auto && model_preference.is_some() {
-            SearchMode::Pro
-        } else {
-            mode
-        };
+        model: Option<ModelPreference>,
+        notify: &F,
+    ) -> Result<PerplexityResponse, McpError>
+    where
+        F: (Fn(usize, String) -> Fut) + Send + Sync,
+        Fut: Future<Output = ()> + Send,
+    {
+        let effective_mode =
+            if mode == SearchMode::Auto && model.is_some() { SearchMode::Pro } else { mode };
 
-        let mut request =
-            SearchRequest::new(&params.query).mode(effective_mode).incognito(true);
+        let mut request = SearchRequest::new(&params.query)
+            .mode(effective_mode)
+            .language("en-US")
+            .incognito(self.incognito);
 
-        if let Some(model_preference) = model_preference {
-            request = request.model(model_preference);
+        if let Some(model) = model {
+            request = request.model(model);
         }
 
         if let Some(sources) = params.sources
             && !sources.is_empty()
         {
-            let parsed_sources: Vec<Source> =
+            let srcs: Vec<Source> =
                 sources.iter().filter_map(|s| s.parse::<Source>().ok()).collect();
-            if !parsed_sources.is_empty() {
-                request = request.sources(parsed_sources);
+            if !srcs.is_empty() {
+                request = request.sources(srcs);
             }
         }
 
-        if let Some(language) = params.language {
-            request = request.language(language);
+        if !params.follow_up_uuid.is_empty() {
+            request = request.follow_up(FollowUpContext {
+                backend_uuid: Some(params.follow_up_uuid),
+                attachments: vec![],
+            });
         }
 
-        let response = self.client.search(request).await.map_err(|e| {
-            McpError::internal_error(format!("Perplexity API error: {}", e), None)
+        enum Progress {
+            Event(SearchEvent),
+            Tick,
+            End,
+        }
+
+        let mut interval = time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
+        let (last, count, _) = self
+            .client
+            .search_stream(request)
+            .await
+            .map_err(|e| McpError::internal_error(format!("Perplexity API error: {e}"), None))?
+            .map(|item| {
+                item.map_err(|error| {
+                    McpError::internal_error(
+                        format!("Perplexity API stream error: {error}"),
+                        None,
+                    )
+                })
+                .map(Progress::Event)
+            })
+            // Force a final window flush before signaling stream end.
+            .chain(tokio_stream::iter([
+                Ok::<Progress, McpError>(Progress::Tick),
+                Ok::<Progress, McpError>(Progress::End),
+            ]))
+            .merge(
+                IntervalStream::new(interval)
+                    .skip(1)
+                    .map(|_| Ok::<Progress, McpError>(Progress::Tick)),
+            )
+            .map_while(|item| match item {
+                Ok(Progress::End) => None,
+                _ => Some(item),
+            })
+            .try_fold((None, 0usize, 0usize), |(last, total, count), event| async move {
+                match event {
+                    Progress::Event(event) => Ok((Some(event), total + 1, count + 1)),
+                    Progress::Tick => {
+                        if count > 0 {
+                            notify(total, format!("Received {} event(s).", count)).await;
+                        }
+                        Ok((last, total, 0))
+                    }
+                    Progress::End => Ok((last, total, count)),
+                }
+            })
+            .await?;
+
+        let last = last.ok_or_else(|| {
+            McpError::internal_error("Perplexity API returned no events", None)
         })?;
-        let perplexity_web_api::SearchResponse { answer, web_results, follow_up, .. } =
-            response;
+        let total = count + 1;
+        notify(count, format!("Totally received {} event(s).", count)).await;
+
+        let markdown =
+            combine_answer_and_web_results(last.answer.as_deref(), &last.web_results)
+                .ok_or_else(|| {
+                    McpError::internal_error("Perplexity API returned no answer", None)
+                })?;
+
+        notify(total, "Web research complete.".to_string()).await;
 
         Ok(PerplexityResponse {
-            answer,
-            web_results,
-            follow_up: FollowUpInfo {
-                backend_uuid: follow_up.backend_uuid,
-                attachments: follow_up.attachments,
-            },
+            answer: markdown,
+            follow_up_uuid: last.backend_uuid.unwrap_or_default(),
         })
     }
 }
 
+// ---------------------------------------------------------------------------
+// Tool definition
+// ---------------------------------------------------------------------------
+
 #[tool_router]
 impl PerplexityServer {
-    /// Quick web search returning only links, titles, and snippets.
-    ///
-    /// Always uses the turbo model. No generated answer is included.
-    #[tool(
-        name = "perplexity_search",
-        description = "Search the web and return a ranked list of results with titles, URLs and snippets. \
-                Best for: finding specific URLs, checking recent news, verifying facts, discovering sources. \
-                Fastest and cheapest option. \
-                Returns formatted results (title, URL, snippet) — no AI synthesis. \
-                For AI-generated answers with citations, use perplexity_ask instead.",
-        annotations(
-            title = "Search the Web",
-            read_only_hint = true,
-            open_world_hint = true,
-            destructive_hint = false,
-            idempotent_hint = false
-        )
-    )]
-    pub async fn perplexity_search(
-        &self,
-        Parameters(params): Parameters<PerplexityRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        let response = self.do_search(params, SearchMode::Auto, None).await?;
-        to_json_tool_result(&SearchOnlyResponse { web_results: response.web_results })
-    }
-
-    /// Ask Perplexity AI a question and get an answer with sources.
-    ///
-    /// Uses the configured ask model.
     #[tool(
         name = "perplexity_ask",
-        description = "Answer a question using web-grounded AI. \
-                Best for: quick factual questions, summaries, explanations, and general Q&A. \
-                Returns a text response with formatted results (title, URL, snippet). \
-                For in-depth multi-source research, use perplexity_research instead. \
-                For step-by-step reasoning and analysis, use perplexity_reason instead.",
+        description = "Search the public web and return a cited Markdown answer. Supports \
+                       multi-turn follow-ups via the returned follow_up_uuid.",
         annotations(
-            title = "Ask Perplexity",
+            title = "Web Research",
             read_only_hint = true,
             open_world_hint = true,
             destructive_hint = false,
-            idempotent_hint = false
+            idempotent_hint = false,
         )
     )]
     pub async fn perplexity_ask(
         &self,
         Parameters(params): Parameters<PerplexityRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        let response = self
-            .do_search(params, SearchMode::Auto, self.ask_model.map(ModelPreference::from))
-            .await?;
-        to_json_tool_result(&response)
-    }
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<PerplexityResponse>, McpError> {
+        let peer = context.peer;
+        let token = context.meta.get_progress_token();
+        let notify = move |progress: usize, message: String| {
+            let ctx = token.as_ref().cloned().map(|token| (peer.clone(), token));
+            async move {
+                if let Some((peer, token)) = ctx {
+                    let noti = ProgressNotificationParam::new(token, progress as f64)
+                        .with_message(message);
+                    if let Err(error) = peer.notify_progress(noti).await {
+                        debug!("failed to send progress notification: {error}");
+                    }
+                }
+            }
+        };
+        notify(0, "Starting web research.".to_string()).await;
 
-    /// Deep, comprehensive research using Perplexity's sonar-deep-research model.
-    ///
-    /// Best for: Complex topics requiring detailed investigation, comprehensive reports,
-    /// and in-depth analysis. Provides thorough analysis with citations.
-    #[tool(
-        name = "perplexity_research",
-        description = "Conduct deep, multi-source research on a topic. \
-                Best for: literature reviews, comprehensive overviews, investigative queries needing \
-                many sources. Returns a detailed response with numbered citations. \
-                Significantly slower than other tools (60+ seconds). \
-                For quick factual questions, use perplexity_ask instead. \
-                For logical analysis and reasoning, use perplexity_reason instead.",
-        annotations(
-            title = "Deep Research",
-            read_only_hint = true,
-            open_world_hint = true,
-            destructive_hint = false,
-            idempotent_hint = false
-        )
-    )]
-    pub async fn perplexity_research(
-        &self,
-        Parameters(params): Parameters<PerplexityRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        to_json_tool_result(&self.do_search(params, SearchMode::DeepResearch, None).await?)
-    }
+        let mode = if params.reasoning { SearchMode::Reasoning } else { SearchMode::Auto };
 
-    /// Advanced reasoning and problem-solving using Perplexity's sonar-reasoning-pro model.
-    ///
-    /// Best for: Logical problems, complex analysis, decision-making,
-    /// and tasks requiring step-by-step reasoning.
-    #[tool(
-        name = "perplexity_reason",
-        description = "Analyze a question using step-by-step reasoning with web grounding. \
-                Best for: math, logic, comparisons, complex arguments, and tasks requiring chain-of-thought. \
-                Returns a reasoned response with numbered citations. \
-                For quick factual questions, use perplexity_ask instead. \
-                For comprehensive multi-source research, use perplexity_research instead.",
-        annotations(
-            title = "Advanced Reasoning",
-            read_only_hint = true,
-            open_world_hint = true,
-            destructive_hint = false,
-            idempotent_hint = false
-        )
-    )]
-    pub async fn perplexity_reason(
-        &self,
-        Parameters(params): Parameters<PerplexityRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        to_json_tool_result(
-            &self
-                .do_search(
-                    params,
-                    SearchMode::Reasoning,
-                    self.reason_model.map(ModelPreference::from),
-                )
-                .await?,
-        )
+        let model = if params.reasoning {
+            self.reason_model.map(ModelPreference::from)
+        } else {
+            self.ask_model.map(ModelPreference::from)
+        };
+
+        let response = self.do_search(params, mode, model, &notify).await?;
+
+        Ok(Json(response))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Server handler
+// ---------------------------------------------------------------------------
 
 #[tool_handler]
 impl ServerHandler for PerplexityServer {
     fn get_info(&self) -> ServerInfo {
-        let mut instructions = String::from(
-            "Perplexity AI server for web-grounded search. \
-            All tools are read-only and access live web data. \
-            Use perplexity_search for finding URLs, facts, and recent news. \
-            Use perplexity_ask for quick AI-answered questions with citations.",
+        let instructions = String::from(
+            "Read-only web research server. Results reflect live web content and may differ \
+             between calls. Latency: ~20-60s standard, ~60-180s with reasoning enabled.",
         );
-        if !self.tokenless {
-            instructions.push_str(
-                " Use perplexity_research for in-depth multi-source investigation (slow, 60s+). \
-                Use perplexity_reason for complex analysis requiring step-by-step logic.",
-            );
-        }
 
         let server_info =
             Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
